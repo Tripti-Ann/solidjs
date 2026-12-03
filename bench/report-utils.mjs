@@ -73,6 +73,56 @@ export function summarizeByOperationKind(measurements) {
   );
 }
 
+export const timerFloorToleranceMs = 0.000001;
+
+export function classifyTimerFloor(measurements, resolutionMs, toleranceMs = timerFloorToleranceMs) {
+  if (!Number.isFinite(resolutionMs) || resolutionMs <= 0 || !Number.isFinite(toleranceMs) || toleranceMs < 0 || toleranceMs >= resolutionMs / 100) {
+    throw new Error("Timer resolution must be positive and tolerance smaller than 1% of a step");
+  }
+  const measured = measurements.filter((entry) => entry.phase === "measured");
+  const count = measured.filter((entry) => entry.updateLatencyMs <= resolutionMs + toleranceMs).length;
+  return {
+    count,
+    total: measured.length,
+    zeros: measured.filter((entry) => entry.updateLatencyMs === 0).length,
+    flag: count === 0 ? "" : count / measured.length > 0.1 ? "**" : "*",
+  };
+}
+
+export function timerFloorByKind(measurements, resolutionMs, toleranceMs = timerFloorToleranceMs) {
+  return Object.fromEntries([...new Set(measurements.filter((entry) => entry.phase === "measured").map((entry) => entry.operationKind))]
+    .map((kind) => [kind, classifyTimerFloor(measurements.filter((entry) => entry.operationKind === kind), resolutionMs, toleranceMs)]));
+}
+
+export function auditTimerFloor(report) {
+  const resolution = report.configuration.environment.timerResolutionMs;
+  return report.records.flatMap((record) => ["rawMeasurements", "capturedRawMeasurements"].flatMap((pass) => {
+    const available = record.runs.filter((run) => Array.isArray(run[pass]));
+    if (available.length === 0) return [];
+    const measurements = available.flatMap((run) => run[pass]);
+    const kinds = [...new Set(measurements.filter((entry) => entry.phase === "measured").map((entry) => entry.operationKind))];
+    return ["all", ...kinds].map((kind) => {
+      const select = (entries) => kind === "all" ? entries : entries.filter((entry) => entry.operationKind === kind);
+      const original = classifyTimerFloor(select(measurements), resolution, 0);
+      const recalculated = classifyTimerFloor(select(measurements), resolution);
+      return {
+        scenario: record.scenario, framework: record.framework, variant: record.variant,
+        pass, kind,
+        storedCount: pass === "rawMeasurements" && kind === "all"
+          ? available.reduce((sum, run) => sum + run.atOrBelowTimerResolutionCount, 0) : null,
+        original, recalculated,
+        countChanged: original.count !== recalculated.count,
+        flagChanged: original.flag !== recalculated.flag,
+        perRun: available.map((run) => ({
+          run: run.run,
+          original: classifyTimerFloor(select(run[pass]), resolution, 0),
+          recalculated: classifyTimerFloor(select(run[pass]), resolution),
+        })),
+      };
+    });
+  }));
+}
+
 // PrePaint and Layerize are the current Chrome pipeline steps; RecalculateStyles, UpdateLayerTree, and CompositeLayers are older names.
 export const renderingEventNames = [
   "Layout",

@@ -34,7 +34,7 @@ export interface BenchmarkOptions {
 export type BenchmarkRunOptions = Pick<
   BenchmarkOptions,
   "warmupIterations" | "iterations"
->;
+> & { tree?: { depth: number; breadth: number } };
 
 export interface MountedTree {
   apply(operation: BenchmarkOperation): void;

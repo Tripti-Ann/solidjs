@@ -8,6 +8,9 @@ import { spawn, spawnSync } from "node:child_process";
 import puppeteer from "puppeteer";
 import {
   classifyProcessLifecycles,
+  classifyTimerFloor,
+  timerFloorByKind,
+  timerFloorToleranceMs,
   describeRuns,
   shuffled,
   summarizeByOperationKind,
@@ -25,6 +28,9 @@ const usage = `Usage: npm run metrics:chrome -- [--flag=value ...]
   --suiteRuns=N                Repeated runs per condition in one browser session (default: 10)
   --warmup=N                   Warm-up operations per run (default: 5)
   --iterations=N               Measured operations per run (default: 25)
+  --blockLength=K              Opt-in untraced block average of K complete apply calls (no per-operation timing)
+  --depth=N                    Supplementary tree depth (requires --breadth)
+  --breadth=N                  Supplementary tree breadth (requires --depth)
   --shuffle=true|false         Seeded shuffle of condition order per run (default: true)
   --seed=N                     Shuffle seed (default: 1)
   --saveTraces[=true]          Save gzipped Chrome trace files
@@ -55,10 +61,10 @@ if (args.has("help")) {
 
 function readNumberArg(key, fallback, min = 0) {
   const raw = args.get(key);
-  if (raw === undefined) {
+  if (!args.has(key)) {
     return fallback;
   }
-  if (!/^\d+$/.test(raw) || Number(raw) < min) {
+  if (raw === undefined || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) < min) {
     throw new Error(
       `Invalid value for --${key}: ${raw} (expected an integer >= ${min})`,
     );
@@ -230,7 +236,12 @@ const frameworkFilter = args.get("framework");
 const variantFilter = args.get("variant");
 const scenarioFilter = args.get("scenario");
 
-const benchmarkOptions = { warmupIterations, iterations };
+const blockLength = args.has("blockLength") ? readNumberArg("blockLength", undefined, 1) : null;
+if (blockLength !== null && args.has("iterations")) throw new Error("Use --blockLength or --iterations, not both");
+if (blockLength !== null && saveTraces) throw new Error("Block timing does not capture traces");
+if (args.has("depth") !== args.has("breadth")) throw new Error("Supply both --depth and --breadth");
+const tree = args.has("depth") ? { depth: readNumberArg("depth", undefined, 2), breadth: readNumberArg("breadth", undefined, 1) } : undefined;
+const benchmarkOptions = { warmupIterations, iterations: blockLength ?? iterations, ...(tree && { tree }) };
 
 const hostEnvironment = {
   os: os.version(),
@@ -527,13 +538,21 @@ try {
     activeScenarios.map((scenario) => ({ framework, variant, scenario })),
   );
 
+  const workloads = [];
+  for (const scenario of activeScenarios) {
+    workloads.push({ scenario, ...await verifier.page.evaluate(
+      (input) => window.__nestedUiBenchmark.describeCondition(input),
+      { scenario, options: benchmarkOptions, block: blockLength !== null },
+    ) });
+  }
+
   const correctnessResults = [];
   for (const condition of conditions) {
     await verifier.load();
     correctnessResults.push(
       await verifier.page.evaluate(
         (input) => window.__nestedUiBenchmark.verifyCondition(input),
-        { ...condition, options: benchmarkOptions },
+        { ...condition, options: benchmarkOptions, block: blockLength !== null },
       ),
     );
   }
@@ -572,9 +591,11 @@ try {
       pageEnvironment: window.__nestedUiBenchmark.environment,
       traceWindowMarks: window.__nestedUiBenchmark.traceWindowMarks,
     })));
-    cdp = await page.target().createCDPSession();
-    browserCdp = await browser.target().createCDPSession();
-    await cdp.send("Performance.enable");
+    if (blockLength === null) {
+      cdp = await page.target().createCDPSession();
+      browserCdp = await browser.target().createCDPSession();
+      await cdp.send("Performance.enable");
+    }
   }
 
   // Two passes per condition: untraced for update latencies, then traced for CDP, trace, and heap metrics.
@@ -582,6 +603,11 @@ try {
     // Reload per condition so heap and JIT state do not carry over between conditions or runs.
     await loadBenchmarkPage();
     const payload = { ...condition, options: benchmarkOptions, suiteRuns: 1 };
+
+    if (blockLength !== null) {
+      const block = await page.evaluate((input) => window.__nestedUiBenchmark.runBlock(input), payload);
+      return { ...condition, run, positionInRun: position + 1, ...block };
+    }
 
     const primaryBenchmark = await page.evaluate(
       (input) =>
@@ -682,11 +708,8 @@ try {
         aggregate.domMatchesModel && capturedAggregate.domMatchesModel,
       aggregate,
       operationKinds: summarizeByOperationKind(rawMeasurements),
-      atOrBelowTimerResolutionCount: rawMeasurements.filter(
-        (measurement) =>
-          measurement.phase === "measured" &&
-          measurement.updateLatencyMs <= pageEnvironment.timerResolutionMs,
-      ).length,
+      atOrBelowTimerResolutionCount: classifyTimerFloor(rawMeasurements, pageEnvironment.timerResolutionMs).count,
+      timerFloorByKind: timerFloorByKind(rawMeasurements, pageEnvironment.timerResolutionMs),
       rawMeasurements,
       capturedAggregate,
       capturedRawMeasurements,
@@ -741,7 +764,7 @@ try {
             `  DOM mismatch after the measured operations of ${conditionLabel(condition)} run ${run}.`,
           );
         }
-        if (!record.traceMetrics.valid) {
+        if (blockLength === null && !record.traceMetrics.valid) {
           console.warn(
             `  Trace window markers missing for ${conditionLabel(condition)} run ${run}.`,
           );
@@ -753,21 +776,22 @@ try {
     // Keep finished conditions so a late failure does not discard the whole session.
     failure = error;
   }
-  classifyProcessLifecycles(runRecords.map((record) => record.cpuMetrics));
+  if (blockLength === null) classifyProcessLifecycles(runRecords.map((record) => record.cpuMetrics));
 
   const records = conditions
-    .map((condition) =>
-      summarizeCondition(
-        condition,
-        runRecords.filter(
-          (entry) => conditionLabel(entry) === conditionLabel(condition),
-        ),
-      ),
-    )
+    .map((condition) => {
+      const runs = runRecords.filter(
+        (entry) => conditionLabel(entry) === conditionLabel(condition),
+      );
+      if (runs.length === 0) return undefined;
+      return blockLength !== null ? { ...condition, runs } : summarizeCondition(condition, runs);
+    })
     .filter(Boolean);
 
   const report = {
-    protocolVersion: 3,
+    protocolVersion: 4,
+    measurementMode: blockLength !== null ? "block-average" : "individual-operation",
+    experimentRole: "post-October supplementary measurement; not the October experiment",
     generatedAt: new Date().toISOString(),
     ...(failure && { incomplete: true, error: failure.message }),
     sourceUrl: url,
@@ -777,7 +801,11 @@ try {
       tools,
       configFiles,
       servedFiles,
-      scenarios: scenarioDefinitions,
+      scenarios: scenarioDefinitions.map((scenario) => ({ ...scenario, ...(tree ?? {}) })),
+      workloads,
+      blockLength,
+      scheduleVersion: blockLength !== null ? "block-changing-points-v1" : "October-original",
+      timerFloorToleranceMs,
       chrome: {
         headless: true,
         executable: chromeExecutablePath
@@ -799,8 +827,8 @@ try {
       executionLog,
       operationsPerCondition: {
         warmup: warmupIterations,
-        measured: iterations,
-        total: warmupIterations + iterations,
+        measured: benchmarkOptions.iterations,
+        total: warmupIterations + benchmarkOptions.iterations,
       },
       traceWindowMarks: traceWindowMarks ?? null,
       traceCategories,
@@ -810,7 +838,7 @@ try {
       suiteRuns:
         "Repeated measurements within one browser session: one browser launch for all runs, a fresh page load per condition and another before the traced pass. Runs share the browser, GPU, and usually the renderer process; they are not independent fresh-process replications. Runs are interleaved (run 1 of all conditions, then run 2, ...); unless --shuffle=false the order within each run is a seeded shuffle (seed + run). conditionOrder.perRun is the planned order; executionLog is the order actually executed. summaryAcrossRuns describes per-run values (n, nearest-rank median/q1/q3, min, max); missing values are dropped and counted by n.",
       passes:
-        "aggregate/rawMeasurements are the primary pass: untraced, 30 operations back-to-back, no yielding between measured operations. capturedAggregate/capturedRawMeasurements are the traced pass: a separate page load, the same 30 operations, one requestAnimationFrame wait after each measured operation, tracing and CDP sampling active. Captured latencies include tracing overhead and are not primary results.",
+        blockLength !== null ? "One fresh page and mount per block execution. Warmup and measured schedules are continuous, with no reset or yield. Operations and metadata are generated before timing; exactly two performance.now reads bracket K synchronous apply calls, including loop overhead but no per-operation records or timestamps. No outer framework batch. Point values are step + 1 (zero-based schedule step), guaranteeing changes even with no warmup; subtree deltas remain +1. A separate browser verifies every operation first. No traced pass, CPU or heap endpoints. blockAverageMs is not an individual median or p95." : "aggregate/rawMeasurements are the primary pass: untraced, operations back-to-back. capturedAggregate/capturedRawMeasurements are a separate traced, frame-paced pass with the same schedule and fresh page. Captured latencies include tracing overhead and are not primary results.",
       correctness:
         "correctness is a separate pass in its own browser launch with the same served bundle and Chrome flags, before any measurement. For every condition it mounts the initial tree in a bench-host and, after each apply() returns and before yielding, compares every rendered label and the tree-node level sequence with an oracle that does not use the adapters' update helpers. MutationObserver records give the pills mutated per operation. Measurements are skipped if any condition fails.",
       domCheck:
@@ -820,7 +848,7 @@ try {
       control:
         "The Control adapter mounts the same markup as the framework adapters with plain DOM (renderStaticNode of the initial tree) and its apply() ignores the operation. It receives the identical schedule, so its DOM must keep showing the initial tree after every step (checked in the correctness pass). It retains the harness (scheduling, measurement records, frame waits, tracing, CDP sampling) and omits model updates, DOM mutation, and the rendering work DOM changes cause.",
       timerResolution:
-        "environment.timerResolutionMs is the smallest non-zero performance.now() step observed in the page. Latencies at or below it (atOrBelowTimerResolutionCount) are below the effective timer resolution, not literally zero; exact zeros are kept.",
+        "environment.timerResolutionMs is the smallest observed non-zero step. Individual floor counts use resolution + configuration.timerFloorToleranceMs (0.000001 ms, less than 1% of the step); exact zeros remain separate. Counts are descriptive, not a statistical test or proof of timing accuracy. Block averages have no individual-operation floor classification.",
       taskDuration:
         "taskDurationMs is the CDP Performance.getMetrics TaskDuration delta (seconds to ms) between Node-side samples taken just before resuming the measured operations and just after they finish. tracedApplyTotalMs is the sum of the 25 captured apply() latencies. The two cover different windows and kinds of time, so their difference does not isolate work outside apply() and is not reported.",
       cpu: "Process set: every process SystemInfo.getProcessInfo reports for the dedicated browser instance at a sample. cpuMetrics.endpoints are the raw readings (cumulative cpuTime, seconds) at both samples. bothEndpointsCpuTimeMs sums cpuTime deltas of processes present at both samples: exact for those processes and a lower bound for the browser's CPU in the window, assuming a process id is not reused within the window. Processes that start and exit between the samples are never observed. observedProcessesUpperEstimateMs adds the full cumulative readings of end-only processes; it covers observed processes only, is not an upper bound on all browser CPU, and is null when a start-only process exists. lifecycle uses the session's other samples: missing-from-start-sample (seen earlier), first-observed-at-end-sample (never seen before), missing-from-end-sample (seen later), not-observed-again. GPU-process CPU is CPU time of Chrome's GPU process, not GPU hardware execution time.",

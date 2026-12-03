@@ -1,6 +1,6 @@
 # Performance Measurement Protocol
 
-Protocol 3 (2026-10-15; FAIRNESS_SPEC.md version 2.1). Reports from protocol 1 are kept unchanged and are not comparable for CPU and trace metrics; protocol-2 reports can be re-summarised from their raw data.
+Protocol 4 supplementary extension (2026-11-19; FAIRNESS_SPEC.md version 2.2). The October experiment remains protocol 3 (2026-10-15). Its measured revision is `2cc0d9b3effa799418156ffbdae4256607b08d8b`, results `bench/results/2026-10-21T12-15-26-549Z`. New analysis is not a new experiment. New measurements identify protocol 4 and their measurement mode; original individual-operation defaults and adapter behavior are unchanged. Reports from protocol 1 are kept unchanged and are not comparable for CPU and trace metrics; protocol-2+ reports can be reanalysed from raw data.
 
 This protocol aligns benchmark execution with thesis methodology and improves reproducibility.
 
@@ -122,7 +122,9 @@ Work outside the update-latency window:
 Timer resolution:
 
 - `environment.timerResolutionMs` records the smallest observed `performance.now()` step (5 µs when cross-origin isolated). Latencies at or below it are reported as at the effective timer floor, not as zero (`atOrBelowTimerResolutionCount`); exact-zero observations are counted separately.
-- `npm run report` flags rows with any measured latency at or below the resolution (°) and rows where more than 10% are (†). † rows are quantised to timer ticks and must not be used for precise comparisons or ratios.
+- Reanalysis compares raw measured durations with `resolutionMs + 0.000001 ms` (1 ns). This fixed tolerance is 1/5000 of the October nominal 0.005 ms step, is not fitted to counts, and is rejected if it reaches 1% of the recorded step. October one-tick differences ranged from 0.004999995231628418 to 0.005000114440917969 ms (spread about 0.119 ns), consistent with floating-point cancellation in timestamp subtraction. The tolerance admits these representations without admitting two ticks or a clearly larger duration such as 0.006 ms. It does not improve the clock's precision or recover sub-tick latencies.
+- Flags: none when count = 0; `*` when 0 < count/n <= 10%; `**` when count/n > 10%. These retain the descriptive threshold convention (legacy Markdown used degree/dagger glyphs), not a statistical test or proof of timing accuracy. Counts come from raw measured records, never stored counts. Exact zeros are tested with `=== 0` separately. Timer-limited rows must not be used for precise comparisons or ratios.
+- Mixed-workload point and subtree denominators come from their actual measured records (October: 19 point and 6 subtree per run, 190 and 60 across ten runs). Each kind receives its own flag and zero count. Whole-condition warnings are not assigned to its kinds. Per-kind medians and p95s are computed within each run before across-run summaries; pooled counts are descriptive only, not an independent sample.
 
 For each metric:
 
@@ -138,7 +140,7 @@ Interpretation limits:
 
 - The benchmark host is attached to the page but positioned off-screen with `visibility: hidden`, so painting of the tree is minimal; update latency measures framework JavaScript and DOM mutation, not visible rendering.
 - Root Value Updates (key `root-update-propagation`) changes the root value per operation while descendant values remain unchanged. Measured in the correctness pass: one label changes and at most one pill is mutated per operation in every variant. Code-derived (not measured): React baseline re-renders every component (no memoization); React optimized (memo plus memoized children of an unchanged children array), Solid baseline (`<Index>` over an unchanged children array), and Solid optimized (one root signal) do not re-execute descendants.
-- Do not compute latency ratios for conditions marked † (timer-limited).
+- Do not compute latency ratios for conditions marked `**` (timer-limited).
 - Exclude any condition whose correctness pass or `domMatchesModel` check failed.
 
 ## 12. Fairness Guardrails
@@ -153,3 +155,48 @@ Interpretation limits:
 - Add browser version replication runs (for example Chrome stable and beta).
 - Add controlled timer-frequency sensitivity study.
 - Add flat-UI baseline dataset to support direct RQ3 mapping.
+
+## 14. Separate Reanalysis and Supplementary Measurements
+
+Reanalyse October without overwriting or moving any original artifact:
+
+```powershell
+npm run report -- bench/results/2026-10-21T12-15-26-549Z
+```
+
+Outputs go to a new `analysis/<timestamp>/` inside that result folder: `summary.md`, `summary.csv`, `operation-kinds.json`, and `timer-floor-audit.md/json`. The audit includes both passes, strict original versus tolerant recalculated classifications, original stored counts where available, exact zeros, per-kind denominators, and per-run details. Input SHA-256, measured revision, analysis revision/diff hash and analysis-script hashes distinguish the original experiment from subsequent analysis. Machine clock timestamps are recorded verbatim; during implementation this clock reported November 27, not the November 19 session date.
+
+Verified October primary count corrections (each n = 250): Solid baseline root 67 -> 69; Solid optimized root 185 -> 190; Solid optimized mixed 74 -> 76; root Control 246 -> 247. Captured Control corrections: deep 236 -> 242; root 228 -> 232; subtree 232 -> 234; mixed 232 -> 236. No other whole-condition counts change. No condition, per-kind, or per-run flag changes; zeros and raw observations are unchanged. See CONTEXT.md for per-kind counts and preservation hashes.
+
+### Block Average Mode
+
+```powershell
+npm run metrics:chrome -- --scenario=controlled-patterns --blockLength=200 --warmup=5 --suiteRuns=10
+npm run metrics:chrome -- --scenario=controlled-patterns --depth=8 --breadth=3 --blockLength=200 --warmup=5 --suiteRuns=10
+```
+
+Both commands include all four framework variants and Control. The second changes only the configured tree shape relative to the first. Keep block length fixed for shape comparisons; optionally repeat the first with another K as a separately labelled sensitivity check. K must be a positive integer; do not combine `--blockLength` with `--iterations` or `--saveTraces`. Warm-up + measured count is bounded at 100000. No CPU throttling is implemented.
+
+Every block repetition reloads the page and mounts a fresh initial tree. The deterministic schedule is generated in full before mounting/timing, with the original path-selection rules and continuous steps from warm-up into K measured calls, never recycling the original 25-operation sequence. Mixed operation counts can differ with K and are recorded, not assumed. Block schedule `block-changing-points-v1` uses point `nextValue = step + 1` for zero-based schedule step (October used `step`); subtree delta remains +1. Starting from zero, all existing values are at most `step`, so every point assignment changes a value, including at zero warm-up. This deliberate supplementary value offset must be disclosed; the original timing mode retains the original schedule.
+
+Warm-up uses the same mounted state and has no timing reads or records. Immediately afterwards, one `performance.now()` precedes a synchronous indexed loop of K `mounted.apply()` calls and one follows it. There are no per-operation timestamp reads, record allocations, frame yields, diagnostic observers or new outer framework batches. Each React call still performs its own `flushSync`; Solid retains its existing per-operation batching scope. The block includes loop/call overhead and any synchronous framework work/GC. It does not measure deferred paint or application throughput.
+
+The separate correctness browser checks every operation against the oracle before the measured browser starts. The measured block performs a final oracle-label check only after its timing endpoint. No tracing or CDP Performance instrumentation is enabled for blocks. Output includes `measurementMode: block-average`, K, total duration, `blockAverageMs = totalMs/K`, actual point/subtree counts, full schedule/target metadata, warm-up, shape, repetition/order identity and the usual source/environment/bundle provenance. These are elapsed block averages, not individual medians or p95s; they cannot recover the individual latency distribution or prove sub-tick timing accuracy. Repetitions share a browser session and are not independent replications.
+
+```powershell
+npm run report -- bench/results/REPLACE_WITH_NEW_RESULT_FOLDER
+```
+
+For blocks this creates `analysis/<timestamp>/block-summary.md/json`, one row per block execution, with no fabricated individual-operation statistics. Retain the complete timestamped result folder and source revision. Larger-tree/K performance experiments have not been run as part of implementation; only small integration checks were performed.
+
+### Size Sensitivity With Individual Timing
+
+```powershell
+npm run metrics:chrome -- --scenario=controlled-patterns --depth=8 --breadth=3 --warmup=5 --iterations=25 --suiteRuns=10 --saveTraces
+```
+
+`--depth` and `--breadth` must be supplied together. Validated integer limits: depth 2..300, breadth 1..8, at most 50000 total nodes. Limits are safety bounds, not evidence that every shape is practical on the original machine. Scenario keys and default shapes remain stable. The selected configuration and deterministic schedule are shared by every included variant and Control; target paths are validated before measurement. `configuration.workloads` records total nodes and, for every scheduled operation, path, target depth, affected subtree size (1 for point), kind and value. The original 5/25 individual timing and separate traced, frame-paced pass remain available without these flags.
+
+Total tree size is not the same as affected work. Root-only signal updates still change one root value, regardless of descendant count. Increasing depth can also change the mid-depth target rule; for breadth 3, controlled depth 7 -> 8 increases total nodes 3280 -> 9841 while keeping the affected mid-depth subtree at 121 nodes. Interpret the recorded target metadata, not size alone.
+
+The deep-tree baseline result has no established causal explanation here. Candidate hypotheses include path-copying/traversal cost, React reconciliation versus Solid `<Index>` reactive propagation, compiler output, JIT warm-up, allocation/GC and the difference between a 101-node chain and balanced trees. Investigate these with separate diagnostic instrumentation and controlled experiments, never inside the performance measurements or by changing the adapters during this study.

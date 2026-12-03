@@ -8,7 +8,7 @@ This project compares SolidJS and React performance for deeply nested UI workloa
 npm install
 npm test                 # correctness tests (about 1 minute)
 npm run metrics          # builds, serves, and measures the full matrix (about 8 minutes)
-npm run report           # writes summary.md and summary.csv next to the newest complete report
+npm run report           # writes a new analysis/<timestamp>/ folder under the newest measured report
 ```
 
 Quick try (one run, one condition plus Control, under a minute): `npm run metrics -- --suiteRuns=1 --framework=Solid --variant=optimized --scenario=deep-leaf-updates`. Correctness only: `npm run metrics -- --verifyOnly`. Commit your changes before a thesis run; the report records the git commit and warns about uncommitted changes.
@@ -36,7 +36,7 @@ For looking at and checking the benchmark, not for thesis numbers.
 
 ## Nested research scenarios
 
-Each scenario has a fixed tree shape (depth × breadth).
+Each scenario has a fixed default tree shape (depth × breadth). Supplementary CLI overrides are described below; scenario keys remain unchanged.
 
 - Deep tree updates (100 × 1)
 - Root value updates (7 × 3, key `root-update-propagation`): repeated root-value updates in a nested tree; only the root's displayed value changes; no framework Context API is used
@@ -59,7 +59,7 @@ Each scenario has a fixed tree shape (depth × breadth).
 - `npm run test`: run test suite once
 - `npm run test:watch`: run tests in watch mode
 - `npm run metrics:chrome` (alias `npm run metrics`): run Puppeteer + CDP and trace metric capture against the production build
-- `npm run report [-- <results folder>]`: summarize a Chrome report into `summary.md` and `summary.csv` (default: newest report with measurements; earlier summaries move to `superseded/`)
+- `npm run report [-- <results folder>]`: write a separate `analysis/<timestamp>/` with summary and audit outputs (default: newest report with measurements). Original reports, traces and summaries are never overwritten or moved. Block reports get dedicated block summaries.
 
 ## Automated Chrome Metrics Capture
 
@@ -83,7 +83,7 @@ Steps:
 
 1. Run `npm run metrics:chrome`. It runs `vite build`, starts `vite preview` on port 4173, and stops it at the end. If port 4173 is already in use, it stops with an error so an outdated build is never measured by accident.
 2. To measure a server you started yourself, pass `--url=...` (the report records `buildMode` and warns when it is not `production`).
-3. Run `npm run report` to get the summary tables: run-level medians (median, IQR, and every run in execution order), within-run statistics (median, IQR, mean, p95, 1000/mean calculated per run before aggregation), captured-pass trace, CPU, and heap metrics with across-run IQRs, and the correctness pass. Every table states its n; values at the timer floor are flagged (°, †). Existing summaries are moved to `superseded/` rather than overwritten.
+3. Run `npm run report` to get the summary tables: run-level medians (median, IQR, and every run in execution order), within-run statistics (median, IQR, mean, p95, 1000/mean calculated per run before aggregation), captured-pass trace, CPU, and heap metrics with across-run IQRs, and the correctness pass. Every table states its n. Raw-record timer-floor counts use a fixed 1 ns numerical tolerance, with separate exact zeros and per-kind denominators. Flags are `*` for >0 and <=10%, `**` for >10%, none for zero; descriptive warnings, not statistical tests or proof of timing accuracy. A separate audit compares strict original and corrected counts/flags for both passes.
 
 If a run fails part-way, the conditions finished so far are still saved, marked `"incomplete": true`, and the preview server is always stopped.
 
@@ -100,6 +100,8 @@ Flags (all optional, `--name=value`; `npm run metrics:chrome -- --help` lists th
 | `--suiteRuns`               | `10`                                       | Repeated runs per condition (one browser session)                 |
 | `--shuffle` / `--seed`      | `true` / `1`                               | Seeded shuffle of condition order within each run                 |
 | `--warmup` / `--iterations` | `5` / `25`                                 | Warm-up and measured operations                                   |
+| `--blockLength`             | off                                        | Opt-in K-call block average; cannot combine with iterations or traces |
+| `--depth` / `--breadth`     | scenario defaults                          | Supplementary shape, supply both; depth 2..300, breadth 1..8, <=50000 nodes |
 | `--saveTraces`              | `false`                                    | Save gzipped Chrome trace files (`--saveTraces` alone also works) |
 | `--verifyOnly`              | `false`                                    | Only run the in-browser correctness pass                          |
 | `--chromeExecutablePath`    | auto                                       | Chrome binary (also `CHROME_EXECUTABLE_PATH`)                     |
@@ -107,11 +109,38 @@ Flags (all optional, `--name=value`; `npm run metrics:chrome -- --help` lists th
 Output:
 
 - Report path: `bench/results/<timestamp>/chrome-metrics-report.json`
-- Summary (after `npm run report`): `bench/results/<timestamp>/summary.md` and `summary.csv`
+- Analysis (after `npm run report`): `bench/results/<timestamp>/analysis/<analysis timestamp>/summary.md`, `summary.csv`, `operation-kinds.json`, `timer-floor-audit.md/json`; blocks instead have `block-summary.md/json`
 - Optional trace files: `bench/results/<timestamp>/*.trace.json.gz`
 - With uncommitted changes: `source.patch` and `source-untracked/` next to the report
 
-`npm run report` summarises protocol-2 and protocol-3 reports; older reports keep their original summaries.
+`npm run report` supports protocol-2+ raw reports; older reports keep their original summaries. New captures identify supplementary protocol 4; October measurements remain protocol 3.
+
+## October Audit And Supplementary Runs
+
+The reported experiment is revision `2cc0d9b3effa799418156ffbdae4256607b08d8b`, folder `bench/results/2026-10-21T12-15-26-549Z`, ten repetitions, 5 warm-up + 25 measured operations per pass, untraced individual timing plus a separate traced/frame-paced pass. Do not describe new analysis or new runs as this experiment.
+
+```powershell
+npm run report -- bench/results/2026-10-21T12-15-26-549Z
+```
+
+The audit corrects four primary whole-condition counts: Solid baseline root 67 -> 69, Solid optimized root 185 -> 190, Solid optimized mixed 74 -> 76, root Control 246 -> 247 (each /250). Four captured Control counts also change; no condition, operation-kind or per-run flags change. Zeros and raw latencies are unchanged. Mixed framework subtree operations have no floor observations; Solid optimized point operations have 76/190, not a whole-condition denominator of 250. Exact results and hashes are in CONTEXT.md and generated audit files.
+
+On the original machine, review/commit this supplementary implementation separately, run `npm ci`, close unrelated workloads, match the October power/OS/browser settings where possible and record any differences. The runner records current dependency, browser, machine and source provenance; the October bundle is not silently reused. Run commands sequentially with port 4173 free, all framework variants and Control included:
+
+```powershell
+# Block sensitivity at the original mixed-workload shape
+npm run metrics:chrome -- --scenario=controlled-patterns --blockLength=200 --warmup=5 --suiteRuns=10
+# Matched K, larger tree (a separate supplementary condition)
+npm run metrics:chrome -- --scenario=controlled-patterns --depth=8 --breadth=3 --blockLength=200 --warmup=5 --suiteRuns=10
+# Optional size sensitivity using original individual timing and tracing
+npm run metrics:chrome -- --scenario=controlled-patterns --depth=8 --breadth=3 --iterations=25 --warmup=5 --suiteRuns=10 --saveTraces
+# After EACH command, substitute its printed result folder
+npm run report -- bench/results/REPLACE_WITH_NEW_RESULT_FOLDER
+```
+
+Blocks use one fresh page/mount per repetition, continuous warm-up then K pre-generated operations, and only two clock reads. Point values are `step + 1` instead of October's `step` (subtree deltas remain +1), guaranteeing changing values even with zero warm-up. Each React call still has its own `flushSync`; Solid's per-operation batch scope is unchanged. No outer batch, per-operation measurement records, tracing or CDP Performance instrumentation are added. Correctness is checked in a separate browser first, and final labels after timing. Reports give K, total elapsed time, `blockAverageMs`, actual point/subtree counts, repetition/order, workload targets and full provenance, not individual-operation medians/p95s. A block average includes loop overhead and does not recover the latency distribution or establish sub-tick timing accuracy.
+
+Tree metadata records total nodes, target depth and affected subtree size for every scheduled operation. Larger total size does not necessarily increase root-only signal-update work; controlled depth 7 -> 8 also keeps the affected mid-depth subtree size at 121 nodes despite tripling total nodes. Do not infer update work from total size alone. No CPU throttling is implemented. Larger-tree performance experiments above have **not** been run; small production-browser integration checks are not thesis evidence. Deep-tree baseline explanations remain hypotheses for separate diagnostics; adapters and the shared update algorithm have not been optimized or rewritten.
 
 ## Documentation
 

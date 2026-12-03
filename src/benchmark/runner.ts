@@ -211,7 +211,26 @@ export function createScenario(
   schedule: BenchmarkOperation[];
   options: BenchmarkOptions;
 } {
-  const { depth, breadth, schedule } = scenarioDefinitions[scenarioKey];
+  const definition = scenarioDefinitions[scenarioKey];
+  if (!definition) throw new Error(`Unknown scenario: ${scenarioKey}`);
+  const { depth, breadth } = options.tree ?? definition;
+  const { schedule } = definition;
+  if (!Number.isSafeInteger(options.warmupIterations) || options.warmupIterations < 0 ||
+      !Number.isSafeInteger(options.iterations) || options.iterations < 1 ||
+      options.warmupIterations + options.iterations > 100_000) {
+    throw new Error("Operation counts must be integers: warmup >= 0, iterations >= 1, total <= 100000");
+  }
+  if (!Number.isSafeInteger(depth) || depth < 2 || depth > 300 ||
+      !Number.isSafeInteger(breadth) || breadth < 1 || breadth > 8) {
+    throw new Error("Tree depth must be 2..300 and breadth 1..8 (integers)");
+  }
+  let nodes = 1;
+  let levelNodes = 1;
+  for (let level = 1; level <= depth; level += 1) {
+    levelNodes *= breadth;
+    nodes += levelNodes;
+    if (nodes > 50_000) throw new Error("Tree exceeds 50000 nodes");
+  }
   const root = createTree(depth, breadth);
   return {
     root,
@@ -227,6 +246,79 @@ export function createScenario(
       iterations: options.iterations,
     },
   };
+}
+
+export function createBlockScenario(scenario: BenchmarkScenarioKey, options: BenchmarkRunOptions) {
+  const workload = createScenario(scenario, options);
+  workload.schedule = workload.schedule.map((operation, index) => ({
+    ...operation,
+    nextValue: operation.kind === "point" ? index + 1 : operation.nextValue,
+  }));
+  return workload;
+}
+
+export function describeWorkload(root: TreeNode, schedule: BenchmarkOperation[]) {
+  const countNodes = (node: TreeNode): number =>
+    1 + node.children.reduce((sum, child) => sum + countNodes(child), 0);
+  return {
+    totalNodes: countNodes(root),
+    operations: schedule.map((operation, index) => {
+      const target = operation.path.reduce<TreeNode | undefined>(
+        (node, child) => Number.isInteger(child) && child >= 0 ? node?.children[child] : undefined,
+        root,
+      );
+      if (!target) throw new Error(`Invalid target path at operation ${index + 1}`);
+      return {
+        ...operation,
+        step: index + 1,
+        targetDepth: operation.path.length,
+        affectedSubtreeSize: operation.kind === "subtree" ? countNodes(target) : 1,
+      };
+    }),
+  };
+}
+
+export function runTimingBlock(
+  adapter: BenchmarkAdapter,
+  scenario: BenchmarkScenarioKey,
+  options: BenchmarkRunOptions,
+) {
+  const { root, schedule, options: resolvedOptions } = createBlockScenario(scenario, options);
+  const workload = describeWorkload(root, schedule);
+  const warmup = schedule.slice(0, options.warmupIterations);
+  const measured = schedule.slice(options.warmupIterations);
+  const operationCounts = {
+    point: measured.filter((operation) => operation.kind === "point").length,
+    subtree: measured.filter((operation) => operation.kind === "subtree").length,
+  };
+  const host = document.createElement("div");
+  host.className = "bench-host";
+  document.body.append(host);
+  const mounted = adapter.mount(host, root);
+  try {
+    for (const operation of warmup) mounted.apply(operation);
+    const start = performance.now();
+    for (let index = 0; index < measured.length; index += 1) {
+      mounted.apply(measured[index]);
+    }
+    const totalMs = performance.now() - start;
+    return {
+      measurementMode: "block-average" as const,
+      framework: adapter.framework,
+      variant: adapter.variant,
+      scenario,
+      options: resolvedOptions,
+      blockLength: measured.length,
+      totalMs,
+      blockAverageMs: totalMs / measured.length,
+      operationCounts,
+      workload,
+      domMatchesModel: renderedLabelsMatch(host, expectedFinalLabels(adapter, root, schedule)),
+    };
+  } finally {
+    mounted.dispose();
+    host.remove();
+  }
 }
 
 async function runScenario(

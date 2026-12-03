@@ -1,6 +1,9 @@
 import "./style.css";
 import {
   createScenario,
+  createBlockScenario,
+  describeWorkload,
+  runTimingBlock,
   getNestedBenchmarkScenarios,
   nextFrame,
   runNestedResearchSuite,
@@ -31,6 +34,7 @@ interface AutomationConditionInput {
   suiteRuns: number;
   captureMetrics?: boolean;
   pauseAtMeasurementBoundaries?: boolean;
+  block?: boolean;
 }
 
 type BoundaryPhase = "after-warmup" | "after-measured";
@@ -42,6 +46,8 @@ interface AutomationApi {
   buildMode: string;
   environment: ReturnType<typeof getExperimentEnvironment>;
   traceWindowMarks: typeof traceWindowMarks;
+  runBlock(input: AutomationConditionInput): ReturnType<typeof runTimingBlock>;
+  describeCondition(input: AutomationConditionInput): ReturnType<typeof describeWorkload>;
   runCondition(input: AutomationConditionInput): Promise<{
     aggregate: BenchmarkResult;
     runs: BenchmarkResult[];
@@ -49,7 +55,7 @@ interface AutomationApi {
   verifyCondition(
     input: Pick<
       AutomationConditionInput,
-      "framework" | "variant" | "scenario" | "options"
+      "framework" | "variant" | "scenario" | "options" | "block"
     >,
   ): CorrectnessResult;
   boundaryPhase: BoundaryPhase | null;
@@ -328,8 +334,14 @@ window.__nestedUiBenchmark = {
   environment: getExperimentEnvironment(),
   traceWindowMarks,
   runCondition: runConditionForAutomation,
-  verifyCondition: ({ framework, variant, scenario, options }) => {
-    const { root, schedule } = createScenario(scenario, options);
+  runBlock: ({ framework, variant, scenario, options }) =>
+    runTimingBlock(resolveAdapter(framework, variant), scenario, options),
+  describeCondition: ({ scenario, options, block }) => {
+    const { root, schedule } = (block ? createBlockScenario : createScenario)(scenario, options);
+    return describeWorkload(root, schedule);
+  },
+  verifyCondition: ({ framework, variant, scenario, options, block }) => {
+    const { root, schedule } = (block ? createBlockScenario : createScenario)(scenario, options);
     return verifyScenario(
       resolveAdapter(framework, variant),
       scenario,

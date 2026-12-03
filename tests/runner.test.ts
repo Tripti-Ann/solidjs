@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createScenario,
+  createBlockScenario,
+  describeWorkload,
+  runTimingBlock,
   getNestedBenchmarkScenarios,
   runNestedResearchSuite,
   summarizeLatencies,
@@ -41,6 +44,66 @@ const thesisOptions = {
 };
 
 describe("nested update benchmark runner", () => {
+  it("uses exactly two timer reads per block and applies every precomputed operation", () => {
+    const calls: unknown[] = [];
+    const adapter: BenchmarkAdapter = {
+      ...controlAdapter,
+      mount(container, root) {
+        const mounted = controlAdapter.mount(container, root);
+        return { ...mounted, apply(operation) { calls.push(operation); mounted.apply(operation); } };
+      },
+    };
+    const clock = vi.spyOn(performance, "now").mockReturnValueOnce(10).mockReturnValueOnce(12);
+    try {
+      const result = runTimingBlock(adapter, "controlled-patterns", { warmupIterations: 5, iterations: 33, tree: { depth: 3, breadth: 2 } });
+      expect(clock).toHaveBeenCalledTimes(2);
+      expect(calls).toHaveLength(38);
+      expect(result.totalMs).toBe(2);
+      expect(result.blockAverageMs).toBe(2 / 33);
+      expect(result).not.toHaveProperty("measurements");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("validates supplementary shapes and operation counts without changing defaults", () => {
+    expect(createScenario("deep-leaf-updates", thesisOptions).options).toEqual({ depth: 100, breadth: 1, ...thesisOptions });
+    for (const tree of [{ depth: 1, breadth: 2 }, { depth: 3.5, breadth: 1 }, { depth: 12, breadth: 3 }, { depth: 3, breadth: 0 }]) {
+      expect(() => createScenario("controlled-patterns", { ...thesisOptions, tree })).toThrow();
+    }
+    expect(() => createScenario("controlled-patterns", { ...thesisOptions, iterations: 0 })).toThrow();
+    const { root, schedule } = createScenario("controlled-patterns", { ...thesisOptions, tree: { depth: 3, breadth: 2 } });
+    expect(describeWorkload(root, schedule).totalNodes).toBe(15);
+    expect(() => describeWorkload(root, [{ kind: "point", path: [2], nextValue: 1 }])).toThrow("Invalid target");
+  });
+
+  it.each(getNestedBenchmarkScenarios().map((scenario) => scenario.key))("keeps every block operation changing values in %s without warmup", (scenario) => {
+    const { root, schedule } = createBlockScenario(scenario, { warmupIterations: 0, iterations: 33, tree: { depth: 3, breadth: 2 } });
+    const oracle = createOracle(root);
+    for (const operation of schedule) {
+      const previous = oracle.labels();
+      oracle.apply(operation);
+      expect(oracle.labels()).not.toEqual(previous);
+    }
+  });
+
+  it.each([...adapters, controlAdapter])("runs correct supplementary blocks on fresh state for $framework $variant", (adapter) => {
+    const options = { warmupIterations: 5, iterations: 41, tree: { depth: 3, breadth: 2 } };
+    const { root, schedule } = createBlockScenario("controlled-patterns", options);
+    const verified = verifyScenario(adapter, "controlled-patterns", root, schedule);
+    expect(verified.passed).toBe(true);
+    if (adapter.framework !== "Control") expect(verified.steps.slice(1).every((step) => step.changedLabels > 0)).toBe(true);
+    const first = runTimingBlock(adapter, "controlled-patterns", options);
+    const second = runTimingBlock(adapter, "controlled-patterns", options);
+    expect(first.blockLength).toBe(41);
+    expect(first.operationCounts).toEqual({ point: 31, subtree: 10 });
+    expect(first.workload.operations).toHaveLength(46);
+    expect(first.workload).toEqual(second.workload);
+    expect(first.domMatchesModel && second.domMatchesModel).toBe(true);
+    expect(first.blockAverageMs).toBe(first.totalMs / 41);
+    expect(first).not.toHaveProperty("medianMs");
+  });
+
   it.each(getNestedBenchmarkScenarios().map((scenario) => scenario.key))(
     "every adapter shows the oracle's labels after each operation of the %s schedule",
     (scenarioKey) => {

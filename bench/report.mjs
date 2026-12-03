@@ -2,8 +2,13 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import {
   describeRuns,
+  auditTimerFloor,
+  classifyTimerFloor,
+  timerFloorByKind,
+  timerFloorToleranceMs,
   describeSpread,
   summarizeByOperationKind,
 } from "./report-utils.mjs";
@@ -44,11 +49,50 @@ async function resolveReportPath(input) {
 const reportPath = await resolveReportPath(process.argv[2]);
 const reportBytes = await fs.readFile(reportPath);
 const report = JSON.parse(reportBytes.toString("utf-8"));
+const analysisStamp = new Date().toISOString().replace(/[:.]/g, "-");
+const outputDir = path.join(path.dirname(reportPath), "analysis", analysisStamp);
 if ((report.protocolVersion ?? 1) < 2) {
   throw new Error(
     `${reportPath} predates protocol 2 (different CPU and trace definitions, no correctness pass); its existing summary files are left unchanged.`,
   );
 }
+await fs.mkdir(outputDir, { recursive: true });
+const provenance = {
+  analyzedAt: new Date().toISOString(),
+  input: path.relative(process.cwd(), reportPath),
+  inputSha256: createHash("sha256").update(reportBytes).digest("hex"),
+  measuredRevision: report.configuration.source.gitCommit,
+  analysisVersion: "timer-floor-audit-v1",
+  analysisRevision: spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf-8" }).stdout?.trim() ?? null,
+  analysisDiffSha256: createHash("sha256").update(spawnSync("git", ["diff", "HEAD"], { maxBuffer: 256 * 1024 * 1024 }).stdout ?? "").digest("hex"),
+  analysisFiles: await Promise.all(["bench/report.mjs", "bench/report-utils.mjs"].map(async (file) => ({ file, sha256: createHash("sha256").update(await fs.readFile(file)).digest("hex") }))),
+  timerFloorToleranceMs,
+};
+if (report.measurementMode === "block-average") {
+  const blocks = report.records.flatMap((record) => record.runs);
+  const lines = ["# Supplementary Block Averages", "", JSON.stringify(provenance), "",
+    "One row per block execution, not individual-operation latency medians or p95s. Repetitions share one browser session and are not independent samples.", "",
+    ...(report.incomplete ? [`INCOMPLETE: ${report.error}`, ""] : []),
+    "| Scenario | Framework | Variant | Run | K | Total ms | Block average ms/op | Point | Subtree | Correct |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ...blocks.map((block) => `| ${[block.scenario, block.framework, block.variant, block.run, block.blockLength, block.totalMs, block.blockAverageMs, block.operationCounts.point, block.operationCounts.subtree, block.domMatchesModel].join(" | ")} |`),
+    "", `Separate correctness pass: ${report.correctness.passed ? "passed" : "FAILED; do not use measurements"}.`,
+  ];
+  await fs.writeFile(path.join(outputDir, "block-summary.md"), lines.join("\n"), { flag: "wx" });
+  await fs.writeFile(path.join(outputDir, "block-summary.json"), JSON.stringify({ provenance, blocks }, null, 2), { flag: "wx" });
+  console.log(`Saved supplementary block summary in ${outputDir}`);
+  process.exit(0);
+}
+const audit = auditTimerFloor(report);
+await fs.writeFile(path.join(outputDir, "timer-floor-audit.json"), JSON.stringify({ provenance, rows: audit }, null, 2), { flag: "wx" });
+await fs.writeFile(path.join(outputDir, "timer-floor-audit.md"), [
+  "# Timer-Floor Reanalysis", "", JSON.stringify(provenance), "",
+  "Original = raw measured durations <= recorded minimum step, without tolerance. Recalculated = step + 0.000001 ms (1 ns). Exact zeros remain separate. Stored counts are included for comparison, never used for recalculation. Flags: none for zero, * for (0,10%], ** for >10%. Descriptive only, not a statistical test or evidence of timing accuracy. Pooled counts describe observations, not independent samples; per-run counts are in JSON. Both passes are audited separately.", "",
+  "| Scenario | Framework | Variant | Pass | Kind | Stored | Original | Recalculated | n | Zeros | Old flag | New flag |",
+  "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+  ...audit.map((row) => `| ${[row.scenario, row.framework, row.variant, row.pass, row.kind, row.storedCount ?? "n/a", row.original.count, row.recalculated.count, row.recalculated.total, row.recalculated.zeros, row.original.flag || "none", row.recalculated.flag || "none"].join(" | ")} |`),
+  "", `${audit.filter((row) => row.countChanged).length} rows change count; ${audit.filter((row) => row.flagChanged).length} rows change flag. Rows include all-operations and per-kind views, not disjoint samples.`,
+].join("\n"), { flag: "wx" });
 const scenarioLabel = (key) =>
   report.configuration.scenarios?.find((scenario) => scenario.key === key)
     ?.label ?? key;
@@ -90,10 +134,7 @@ const rows = report.records.map((record) => {
   const measured = runs.flatMap((run) =>
     run.rawMeasurements.filter((entry) => entry.phase === "measured"),
   );
-  const atOrBelowTimerResolution = runs.reduce(
-    (sum, run) => sum + run.atOrBelowTimerResolutionCount,
-    0,
-  );
+  const atOrBelowTimerResolution = classifyTimerFloor(measured, report.configuration.environment.timerResolutionMs).count;
   const dataLoss = (value) =>
     runs.filter(
       (run) => (run.traceMetrics.dataLossOccurred ?? "unknown") === value,
@@ -172,8 +213,11 @@ const kindRows = report.records.flatMap((record) => {
         kind,
         runs: perRun.length,
         operationsPerRun: perRun[0][kind].count,
+        operationsPerRunActual: perRun.map((run) => run[kind]?.count ?? 0),
+        floor: timerFloorByKind(record.runs.flatMap((run) => run.rawMeasurements), report.configuration.environment.timerResolutionMs)[kind],
         medianLatencyMs: describeRuns(perRun.map((run) => run[kind].medianMs))
           .median,
+        p95LatencyMs: describeRuns(perRun.map((run) => run[kind].p95Ms)).median,
       }));
 });
 
@@ -213,7 +257,7 @@ const runCounts = [...new Set(rows.map((row) => row.runs))].join("/");
 const domMismatchRuns = rows.reduce((sum, row) => sum + row.domMismatchRuns, 0);
 const label = (row) => [row.scenarioLabel, row.framework, row.variant];
 const floorFlag = (row) =>
-  row.timerLimited ? "†" : row.timerFloorAffected ? "°" : "";
+  row.timerLimited ? "\\*\\*" : row.timerFloorAffected ? "\\*" : "";
 const range = (values) => `${Math.min(...values)}–${Math.max(...values)}`;
 const maxRuns = Math.max(0, ...rows.map((row) => row.runs));
 const runColumns = Array.from(
@@ -249,6 +293,7 @@ const stepList = (steps) =>
 const markdown = [
   "# Benchmark summary",
   "",
+  `Post-October analysis ${provenance.analyzedAt}; ${provenance.analysisVersion}. Raw report and original summaries are unchanged. Floor counts are recalculated from measured observations with a ${timerFloorToleranceMs} ms tolerance. Flags: * for >0 and <=10%, ** for >10%; descriptive, not a statistical test or proof of timing accuracy.`,
   ...(report.incomplete
     ? [
         `**Incomplete run:** stopped early (${report.error}); only finished conditions are included.`,
@@ -329,7 +374,7 @@ const markdown = [
     ]),
   ),
   "",
-  `° At least one measured latency of the row is at or below the smallest observed performance.now() step; this is a timer-floor flag, not a claim that those observations are zero. Exact zeros are counted separately. † More than ${timerLimitedShare * 100}%: values are quantised to timer ticks and must not be used for precise comparisons or ratios.`,
+  `\\* More than zero but no more than ${timerLimitedShare * 100}% of measured observations are at or below the timer step plus numerical tolerance; \\*\\* more than ${timerLimitedShare * 100}%. No flag when none qualify. Exact zeros are separate. These are descriptive warnings, not statistical tests or evidence of timing accuracy. Do not use timer-limited rows for precise comparisons or ratios.`,
   "",
   "## Captured (traced) pass: supporting metrics",
   "",
@@ -408,7 +453,7 @@ const markdown = [
         "",
         "## Primary pass: latency by operation kind",
         "",
-        "Latency = median across runs (n = runs) of each run's per-kind median (n = Ops/run operations of that kind).",
+        "Latency = median across runs of each run's per-kind median. The p95 is also computed within each run first, then summarised across runs. Operation denominators and floor/zero counts are derived from raw measured records of that kind only, not inherited from the whole condition. Pooled counts are descriptive, not independent samples.",
         "",
         markdownTable(
           [
@@ -417,15 +462,21 @@ const markdown = [
             "Variant",
             "Kind",
             "n runs",
-            "Ops/run",
+            "Ops in each run",
             "Latency ms",
+            "Within-run p95, median across runs ms",
+            "Floor / actual n",
+            "Zeros / actual n",
           ],
           kindRows.map((row) => [
             ...label(row),
             row.kind,
             row.runs,
-            row.operationsPerRun,
-            fixed(row.medianLatencyMs, 3),
+            row.operationsPerRunActual.join(", "),
+            `${fixed(row.medianLatencyMs, 3)}${row.floor.flag.replaceAll("*", "\\*")}`,
+            fixed(row.p95LatencyMs, 3),
+            `${row.floor.count}/${row.floor.total}`,
+            `${row.floor.zeros}/${row.floor.total}`,
           ]),
         ),
       ]
@@ -433,7 +484,7 @@ const markdown = [
   "",
   "## Correctness pass: DOM changes per operation",
   "",
-  `n = operations checked per condition (warm-up steps 1–${warmup} and measured steps ${warmup + 1}–${warmup + measured}). Changed labels = labels the oracle expects to change; mutated pills = pills with a MutationObserver record; unchanged pills mutated = DOM writes to pills whose expected label did not change. For deep-leaf, Root Value Updates, and controlled patterns, warm-up step 1 repeats 0 to 0; no measured operation is a value no-op. Control applies no updates, so all of its steps have no label changes.`,
+  `n = operations checked per condition (warm-up steps 1–${warmup} and measured steps ${warmup + 1}–${warmup + measured}). Changed labels = labels the oracle expects to change; mutated pills = pills with a MutationObserver record; unchanged pills mutated = DOM writes to pills whose expected label did not change. Unchanged steps are listed below: the October schedule starts with a 0-to-0 point update in deep-leaf, Root Value Updates and controlled patterns (warm-up under the original 5/25 configuration). Control applies no updates, so all its steps have no label changes.`,
   "",
   markdownTable(
     [
@@ -462,22 +513,7 @@ const markdown = [
   "",
 ].join("\n");
 
-const outputDir = path.dirname(reportPath);
-// Earlier summaries are moved aside, never overwritten.
-const supersededDir = path.join(outputDir, "superseded");
-const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-for (const name of ["summary.md", "summary.csv"]) {
-  const existing = path.join(outputDir, name);
-  if (
-    await fs.access(existing).then(
-      () => true,
-      () => false,
-    )
-  ) {
-    await fs.mkdir(supersededDir, { recursive: true });
-    await fs.rename(existing, path.join(supersededDir, `${stamp}-${name}`));
-  }
-}
+await fs.writeFile(path.join(outputDir, "operation-kinds.json"), JSON.stringify(kindRows, null, 2), { flag: "wx" });
 await fs.writeFile(path.join(outputDir, "summary.csv"), csv(rows), "utf-8");
 await fs.writeFile(path.join(outputDir, "summary.md"), markdown, "utf-8");
 // Some Windows consoles garble non-ASCII; the written files stay UTF-8.

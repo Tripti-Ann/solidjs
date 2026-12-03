@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyProcessLifecycles,
+  classifyTimerFloor,
+  timerFloorByKind,
+  auditTimerFloor,
   describeRuns,
   describeSpread,
   percentile,
@@ -11,6 +14,22 @@ import {
 } from "../bench/report-utils.mjs";
 
 describe("report utilities", () => {
+  it("classifies floating boundaries, exact zeros and per-kind denominators from raw data", () => {
+    const records = [0, 0.004999995231628418, 0.005000114440917969, 0.006, 0.01].map((updateLatencyMs, index) => ({ phase: "measured", operationKind: index < 3 ? "point" : "subtree", updateLatencyMs }));
+    records.push({ phase: "warmup", operationKind: "point", updateLatencyMs: 0 });
+    expect(classifyTimerFloor(records, 0.004999995231628418)).toEqual({ count: 3, total: 5, zeros: 1, flag: "**" });
+    expect(timerFloorByKind(records, 0.004999995231628418)).toMatchObject({ point: { count: 3, total: 3, zeros: 1 }, subtree: { count: 0, total: 2, flag: "" } });
+    const ten = Array.from({ length: 10 }, (_, index) => ({ phase: "measured", operationKind: "point", updateLatencyMs: index === 0 ? 0 : 1 }));
+    expect(classifyTimerFloor(ten, 0.005).flag).toBe("*");
+    expect(() => classifyTimerFloor(ten, 0.000001)).toThrow();
+  });
+
+  it("audits legacy raw reports without trusting stored counts or requiring a captured pass", () => {
+    const report = { configuration: { environment: { timerResolutionMs: 0.004999995231628418 } }, records: [{ scenario: "controlled-patterns", framework: "Solid", variant: "optimized", runs: [{ run: 1, atOrBelowTimerResolutionCount: 999, rawMeasurements: [{ phase: "measured", operationKind: "point", updateLatencyMs: 0.005000002682209015 }] }] }] };
+    const [row] = auditTimerFloor(report);
+    expect(row).toMatchObject({ storedCount: 999, original: { count: 0, flag: "" }, recalculated: { count: 1, total: 1, flag: "**" }, flagChanged: true });
+  });
+
   it("uses nearest-rank percentiles and describes run spreads", () => {
     expect(percentile([4, 1, 3, 2], 0.5)).toBe(2);
     expect(percentile([4, 1, 3, 2], 0.95)).toBe(4);

@@ -1,8 +1,8 @@
 # Nested UI Benchmark Fairness Specification
 
-Version 2.1 (2026-10-15), matching report `protocolVersion: 3`. See the version history at the end.
+Version 2.2 (2026-11-19), supplementary report `protocolVersion: 4`. The October experiment remains version 2.1 / protocol 3 and is not relabelled. See the version history at the end.
 
-Independent verification under AI rule 8 for version 2.1: **pending** (no non-author human verification has taken place yet; AI review does not count).
+Independent verification under AI rule 8: version 2.1 (protocols 2–3, revision `2cc0d9b`, experiment `2026-10-21T12-15-26-549Z`) verified 2026-11-09 by the second supervisor, approved with comments; version 2.2: **pending** (AI review does not count).
 
 ## Purpose
 
@@ -57,7 +57,7 @@ Out of scope:
    Each framework must execute the same ordered list of operations for a given scenario.
 
 2. Same tree topology for a scenario:
-   Each scenario has one fixed depth and breadth, identical for all frameworks.
+   Each scenario has one fixed default depth and breadth. Opt-in supplementary overrides must be identical for all variants and Control, validated before measuring and recorded with the actual schedule/target metadata. Stable scenario keys do not imply identical shapes across experiments.
 
 3. Same operation semantics:
 
@@ -65,7 +65,7 @@ Out of scope:
 - subtree operation: apply a delta to all nodes in a subtree rooted at a path.
 
 4. Same warmup and measured iterations:
-   Each condition uses 5 warmup operations excluded from timing, followed by 25 measured operations timed one-by-one using the same timer source.
+   The original/default individual mode uses 5 warmup operations excluded from analysis, followed by 25 measured operations timed one-by-one. Supplementary block mode instead brackets K complete synchronous apply calls with two timer reads, retaining per-call flushSync/batching and no outer batch. Configurable counts must match across corresponding conditions and be recorded; block averages never replace individual medians/p95s.
 
 5. Same host conditions:
    All adapters mount into an offscreen host and are disposed after each scenario.
@@ -150,7 +150,7 @@ Path selection must be deterministic. Any pseudo-random-like path selection must
 
 Report results by framework, variant, and scenario; never collapse them into a single score or overall framework ranking.
 
-Minimum table columns:
+Minimum individual-operation table columns (block reports instead give K, total duration, block average, actual mix, repetition identity and correctness; see PERFORMANCE_PROTOCOL.md section 14):
 
 - scenario
 - framework
@@ -199,6 +199,7 @@ Any change to scenario semantics, operation definitions, or measurement formulas
 
 ## Version History
 
+- 2.2 (2026-11-19, supplementary protocol 4): Original defaults, adapters and shared update algorithm unchanged. Added opt-in validated shape overrides and separately labelled fresh-state block averages, continuous pre-generated schedules, actual operation mixes/target metadata, and independent correctness checking. Blocks offset point values by +1 to avoid initial no-ops; original mode retains October values. Timer reanalysis uses a fixed 1 ns numerical tolerance, bounded below 1% of the step, raw per-kind observations and separate zero counts. Reports write new analysis folders, preserve all original outputs, and record analysis provenance separately. Descriptive `*` / `**` thresholds remain >0 / >10%, not statistical tests. No CPU throttling or adapter optimization. See PERFORMANCE_PROTOCOL.md section 14 for exact commands and interpretation limits.
 - 2.1 (2026-10-15, protocol 3): Workload unchanged. Tracing runs on the page CDP session that also samples metrics, recording `Tracing.tracingComplete.dataLossOccurred` (or "unknown"). CPU observed-process estimate renamed and documented as not an upper bound on all browser CPU. `nonApplyTaskDurationMs` and "above Control" removed (subtraction across different windows). Bootstrap intervals removed. Reports add individual run medians, exact-zero counts, per-run CPU with GPU-process CPU, scenario labels, and preserve earlier summaries in `superseded/`.
 - 2.0 (2026-10-15): Workload, tree shapes, host visibility, `flushSync` scope, and Solid per-operation `batch()` unchanged. Added the in-browser per-operation correctness pass and oracle; post-endpoint final-state check; trace window from page markers with renderer-main-thread union metrics; CPU restricted to processes present at both samples with raw endpoints and lifecycle flags; captured-pass raw latencies kept; provenance (diff, untracked files, configuration and served-bundle hashes); separate within-run and across-run tables; `opsPerSecond` null when the mean is 0; `scriptDurationMs` dropped. Root scenario described as root-value updates. Reports from version 1.x (protocol 1) are not comparable for CPU and trace metrics and are not re-summarised.
 - 1.x (until 2026-10-11): previous protocol.
